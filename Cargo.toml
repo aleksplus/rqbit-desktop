@@ -68,9 +68,10 @@ walkdir = "2"
 # run `cargo patch-crate` once to materialize them into target/patch/ before
 # building.
 [workspace.metadata.patch]
-crates = ["librqbit"]
+crates = ["librqbit", "librqbit-dht"]
 
 # librqbit is patched locally via cargo-patch-crate (see patches/). After cloning,
 # run `cargo patch-crate` once to materialize it into target/patch/ before building.
 [patch.crates-io]
 librqbit = {path = "./target/patch/librqbit-9.1.0"}
+librqbit-dht = {path = "./target/patch/librqbit-dht-9.1.0"}

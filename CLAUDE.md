@@ -68,13 +68,13 @@ Build/run notes:
 
 ## rqbit dependency & patching (cargo-patch-crate)
 
-`librqbit` comes from crates.io at the version pinned in the root `Cargo.toml`. Local API additions live in `patches/librqbit+<version>.patch`, applied by [cargo-patch-crate](https://github.com/mokeyish/cargo-patch-crate):
+`librqbit` comes from crates.io at the version pinned in the root `Cargo.toml`. Local API additions live in `patches/librqbit+<version>.patch`; the related `librqbit-dht` crate is patched the same way. Both are applied by [cargo-patch-crate](https://github.com/mokeyish/cargo-patch-crate):
 
-- `[workspace.metadata.patch]` in the root `Cargo.toml` lists patched crates (currently only `librqbit`; `librqbit-core` is a separate, unpatched dependency).
+- `[workspace.metadata.patch]` in the root `Cargo.toml` lists patched crates (currently `librqbit` and `librqbit-dht`; `librqbit-core` is a separate, unpatched dependency).
 - `[patch.crates-io]` points them at `./target/patch/<crate>-<version>`.
 - **`cargo patch-crate` must run once after cloning** (and after `cargo clean`, which wipes `target/patch/`) before any cargo build — it copies the pristine crate into `target/patch/` and applies `patches/*.patch`.
 
-To modify librqbit: edit `target/patch/librqbit-<version>/` directly, then regenerate the patch file with `cargo patch-crate librqbit` and commit the updated `patches/librqbit+<version>.patch`.
+To modify a patched crate: edit `target/patch/<crate>-<version>/` directly, then regenerate its patch file with `cargo patch-crate <crate>` and commit the updated `patches/<crate>+<version>.patch`.
 
 To upgrade librqbit: bump the version in the root `Cargo.toml`, extract the new source (`cargo patch-crate`), re-apply the local API diff (the fork's librqbit history lives in this repo's git history under `crates/librqbit` — see `git log -- crates/librqbit`), then `cargo patch-crate librqbit` to regenerate the patch and fix any fallout.
 

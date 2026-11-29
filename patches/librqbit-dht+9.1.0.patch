@@ -1,0 +1,292 @@
+diff --git a/src/dht.rs b/src/dht.rs
+index cb418f41..9e325c0e 100644
+--- a/src/dht.rs
++++ b/src/dht.rs
+@@ -38,7 +38,7 @@ use librqbit_dualstack_sockets::{BindDevice, UdpSocket};
+ use parking_lot::RwLock;
+ 
+ use serde::Serialize;
+-use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
++use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel, unbounded_channel};
+ 
+ use tokio_util::sync::CancellationToken;
+ use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
+@@ -60,6 +60,10 @@ struct OutstandingRequest {
+     done: tokio::sync::oneshot::Sender<crate::Result<ResponseOrError>>,
+ }
+ 
++/// Maximum outbound datagrams buffered for the framer. Beyond this, tracked
++/// requests apply backpressure and best-effort responses are dropped.
++const WORKER_CHANNEL_CAPACITY: usize = 1024;
++
+ pub struct WorkerSendRequest {
+     // If this is set, we are tracking the response in inflight_by_transaction_id
+     our_tid: Option<u16>,
+@@ -149,7 +153,7 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksGetPeers {
+             addr,
+         );
+ 
+-        let _ = req.dht.worker_sender.send(WorkerSendRequest {
++        let _ = req.dht.worker_sender.try_send(WorkerSendRequest {
+             our_tid: Some(tid),
+             message,
+             addr,
+@@ -585,7 +589,7 @@ pub struct DhtState {
+     // Sending requests to the worker.
+     rate_limiter: RateLimiter,
+     // This is to send raw messages
+-    worker_sender: UnboundedSender<WorkerSendRequest>,
++    worker_sender: Sender<WorkerSendRequest>,
+ 
+     cancellation_token: CancellationToken,
+ 
+@@ -595,7 +599,7 @@ pub struct DhtState {
+ impl DhtState {
+     fn new_internal(
+         id: Id20,
+-        sender: UnboundedSender<WorkerSendRequest>,
++        sender: Sender<WorkerSendRequest>,
+         routing_table_v4: Option<RoutingTable>,
+         routing_table_v6: Option<RoutingTable>,
+         listen_addr: SocketAddr,
+@@ -626,17 +630,26 @@ impl DhtState {
+         self.inflight_by_transaction_id
+             .insert(key, OutstandingRequest { done: tx });
+         trace!("sending {message:?}");
+-        match self.worker_sender.send(WorkerSendRequest {
+-            our_tid: Some(tid),
+-            message,
+-            addr,
+-        }) {
+-            Ok(_) => {}
+-            Err(_) => {
++        let send_result = tokio::time::timeout(
++            RESPONSE_TIMEOUT,
++            self.worker_sender.send(WorkerSendRequest {
++                our_tid: Some(tid),
++                message,
++                addr,
++            }),
++        )
++        .await;
++        match send_result {
++            Ok(Ok(())) => {}
++            Ok(Err(_)) => {
+                 self.inflight_by_transaction_id.remove(&key);
+                 return Err(Error::DhtDead);
+             }
+-        };
++            Err(_) => {
++                self.inflight_by_transaction_id.remove(&key);
++                return Err(Error::ResponseTimeout(RESPONSE_TIMEOUT));
++            }
++        }
+         match tokio::time::timeout(RESPONSE_TIMEOUT, rx).await {
+             Ok(Ok(r)) => r.map(|r| {
+                 trace!("received {r:?}");
+@@ -767,6 +780,20 @@ impl DhtState {
+         CompactNodeInfo::new_from_iter(it)
+     }
+ 
++    /// Queue a best-effort response without allowing incoming datagrams to
++    /// grow memory without bound. Dropping a response under sustained overload
++    /// is preferable to applying unbounded backpressure to the reader.
++    fn enqueue_worker_response(&self, request: WorkerSendRequest) -> crate::Result<()> {
++        match self.worker_sender.try_send(request) {
++            Ok(()) => Ok(()),
++            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
++                trace!("dropping DHT response: outbound queue is full");
++                Ok(())
++            }
++            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(Error::DhtDead),
++        }
++    }
++
+     fn on_received_message(
+         self: &Arc<Self>,
+         msg: Message<ByteBufOwned>,
+@@ -827,15 +854,11 @@ impl DhtState {
+                 self.get_table_for_addr(addr)
+                     .write()
+                     .mark_last_query(&req.id, now());
+-                self.worker_sender
+-                    .send(WorkerSendRequest {
+-                        our_tid: None,
+-                        message,
+-                        addr,
+-                    })
+-                    .ok()
+-                    .ok_or(Error::DhtDead)?;
+-                Ok(())
++                self.enqueue_worker_response(WorkerSendRequest {
++                    our_tid: None,
++                    message,
++                    addr,
++                })
+             }
+             MessageKind::AnnouncePeer(ann) => {
+                 self.get_table_for_addr(addr)
+@@ -852,15 +875,11 @@ impl DhtState {
+                         ..Default::default()
+                     }),
+                 };
+-                self.worker_sender
+-                    .send(WorkerSendRequest {
+-                        our_tid: None,
+-                        message,
+-                        addr,
+-                    })
+-                    .ok()
+-                    .ok_or(Error::DhtDead)?;
+-                Ok(())
++                self.enqueue_worker_response(WorkerSendRequest {
++                    our_tid: None,
++                    message,
++                    addr,
++                })
+             }
+             MessageKind::GetPeersRequest(req) => {
+                 let want = req
+@@ -885,15 +904,11 @@ impl DhtState {
+                         )),
+                     }),
+                 };
+-                self.worker_sender
+-                    .send(WorkerSendRequest {
+-                        our_tid: None,
+-                        message,
+-                        addr,
+-                    })
+-                    .ok()
+-                    .ok_or(Error::DhtDead)?;
+-                Ok(())
++                self.enqueue_worker_response(WorkerSendRequest {
++                    our_tid: None,
++                    message,
++                    addr,
++                })
+             }
+             MessageKind::FindNodeRequest(req) => {
+                 let want = req
+@@ -914,15 +929,11 @@ impl DhtState {
+                         ..Default::default()
+                     }),
+                 };
+-                self.worker_sender
+-                    .send(WorkerSendRequest {
+-                        our_tid: None,
+-                        message,
+-                        addr,
+-                    })
+-                    .ok()
+-                    .ok_or(Error::DhtDead)?;
+-                Ok(())
++                self.enqueue_worker_response(WorkerSendRequest {
++                    our_tid: None,
++                    message,
++                    addr,
++                })
+             }
+             _ => unreachable!(),
+         }
+@@ -1164,7 +1175,7 @@ impl DhtWorker {
+     async fn framer(
+         &self,
+         socket: &UdpSocket,
+-        mut input_rx: UnboundedReceiver<WorkerSendRequest>,
++        mut input_rx: Receiver<WorkerSendRequest>,
+         output_tx: Sender<(Message<ByteBufOwned>, SocketAddr)>,
+     ) -> crate::Result<()> {
+         let writer = async {
+@@ -1225,7 +1236,7 @@ impl DhtWorker {
+ 
+     async fn start(
+         self,
+-        in_rx: UnboundedReceiver<WorkerSendRequest>,
++        in_rx: Receiver<WorkerSendRequest>,
+         bootstrap_addrs: &[String],
+     ) -> crate::Result<()> {
+         let (out_tx, mut out_rx) = channel(1);
+@@ -1345,7 +1356,7 @@ impl DhtState {
+ 
+             let token = config.cancellation_token.take().unwrap_or_default();
+ 
+-            let (in_tx, in_rx) = unbounded_channel();
++            let (in_tx, in_rx) = channel(WORKER_CHANNEL_CAPACITY);
+             let state = Arc::new(Self::new_internal(
+                 peer_id,
+                 in_tx,
+@@ -1424,16 +1435,20 @@ impl FromSocketAddr for SocketAddrV6 {
+ mod tests {
+     use std::{
+         net::{Ipv4Addr, SocketAddr},
++        str::FromStr,
+         time::Duration,
+     };
+ 
+     use bencode::ByteBufOwned;
+-    use tokio::net::UdpSocket;
++    use librqbit_core::hash_id::Id20;
++    use tokio::{net::UdpSocket, sync::mpsc::channel};
++    use tokio_util::sync::CancellationToken;
+ 
+-    use super::{DhtConfig, DhtState};
++    use super::{DhtConfig, DhtState, WORKER_CHANNEL_CAPACITY, WorkerSendRequest};
+     use crate::{
+-        Dht,
+-        bprotocol::{self, MessageKind},
++        Dht, Error,
++        bprotocol::{self, Message, MessageKind, PingRequest},
++        peer_store::PeerStore,
+     };
+ 
+     async fn start_dht(bootstrap_addr: SocketAddr) -> Dht {
+@@ -1498,4 +1513,48 @@ mod tests {
+         let _ = silent.send_to(&[0u8; 20_000], dht.listen_addr()).await;
+         assert_answers_ping(&dht).await;
+     }
++
++    fn worker_request(id: Id20) -> WorkerSendRequest {
++        WorkerSendRequest {
++            our_tid: None,
++            message: Message {
++                transaction_id: ByteBufOwned::from(&b"test"[..]),
++                version: None,
++                ip: None,
++                kind: MessageKind::PingRequest(PingRequest { id }),
++            },
++            addr: (Ipv4Addr::LOCALHOST, 1234).into(),
++        }
++    }
++
++    #[test]
++    fn best_effort_responses_are_bounded_and_dropped_when_full() {
++        let id = Id20::from_str("00112233445566778899aabbccddeeff00112233").unwrap();
++        let (tx, mut rx) = channel(WORKER_CHANNEL_CAPACITY);
++        let state = DhtState::new_internal(
++            id,
++            tx,
++            None,
++            None,
++            (Ipv4Addr::LOCALHOST, 1234).into(),
++            PeerStore::new(id),
++            CancellationToken::new(),
++        );
++
++        for _ in 0..WORKER_CHANNEL_CAPACITY {
++            state.enqueue_worker_response(worker_request(id)).unwrap();
++        }
++        // The extra response is dropped instead of growing the queue.
++        state.enqueue_worker_response(worker_request(id)).unwrap();
++        for _ in 0..WORKER_CHANNEL_CAPACITY {
++            rx.try_recv().unwrap();
++        }
++        assert!(rx.try_recv().is_err());
++
++        drop(rx);
++        assert!(matches!(
++            state.enqueue_worker_response(worker_request(id)),
++            Err(Error::DhtDead)
++        ));
++    }
+ }

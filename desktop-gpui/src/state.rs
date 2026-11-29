@@ -7,7 +7,7 @@ use app_daemon::columns::{ColumnsHook, ColumnsMethod, ColumnsProvider};
 use app_daemon::server::ApiSlot;
 use librqbit::{api::Api, tracing_subscriber_config_utils::InitLoggingResult};
 use librqbit_dualstack_sockets::TcpListener;
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use parking_lot::RwLock;
 
@@ -95,6 +95,27 @@ struct SessionApi {
     api: Api,
     columns: Option<Arc<ColumnsProvider>>,
     artwork: Option<Arc<ArtworkProvider>>,
+}
+
+/// Drain histogram samples into the bounded summaries even when nobody scrapes
+/// the Prometheus endpoint. `PrometheusBuilder::install_recorder` deliberately
+/// leaves this periodic upkeep to the caller.
+fn spawn_prometheus_upkeep(
+    session: &Session,
+    handle: metrics_exporter_prometheus::PrometheusHandle,
+) {
+    session.spawn(
+        debug_span!("prometheus_upkeep"),
+        "prometheus_upkeep",
+        async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                handle.run_upkeep();
+            }
+        },
+    );
 }
 
 /// Hooks subscribed to `torrent_columns`, converted for the daemon-side
@@ -194,6 +215,9 @@ async fn api_from_config(
     )
     .await
     .context("couldn't set up librqbit session")?;
+    if let Some(handle) = http_api_opts.prometheus_handle.clone() {
+        spawn_prometheus_upkeep(&session, handle);
+    }
 
     let api = Api::new(
         session.clone(),
