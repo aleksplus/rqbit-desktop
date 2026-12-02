@@ -1,5 +1,5 @@
 diff --git a/src/dht.rs b/src/dht.rs
-index cb418f41..9e325c0e 100644
+index cb418f4..851f8b4 100644
 --- a/src/dht.rs
 +++ b/src/dht.rs
 @@ -38,7 +38,7 @@ use librqbit_dualstack_sockets::{BindDevice, UdpSocket};
@@ -40,7 +40,7 @@ index cb418f41..9e325c0e 100644
  
      cancellation_token: CancellationToken,
  
-@@ -595,7 +599,7 @@ pub struct DhtState {
+@@ -595,15 +599,25 @@ pub struct DhtState {
  impl DhtState {
      fn new_internal(
          id: Id20,
@@ -49,7 +49,27 @@ index cb418f41..9e325c0e 100644
          routing_table_v4: Option<RoutingTable>,
          routing_table_v6: Option<RoutingTable>,
          listen_addr: SocketAddr,
-@@ -626,17 +630,26 @@ impl DhtState {
+         peer_store: PeerStore,
+         cancellation_token: CancellationToken,
+     ) -> Self {
+-        let routing_table_v4 = routing_table_v4.unwrap_or_else(|| RoutingTable::new(id, None));
+-        let routing_table_v6 = routing_table_v6.unwrap_or_else(|| RoutingTable::new(id, None));
++        let routing_table_v4 = routing_table_v4
++            .map(|mut table| {
++                table.recalculate_size();
++                table
++            })
++            .unwrap_or_else(|| RoutingTable::new(id, None));
++        let routing_table_v6 = routing_table_v6
++            .map(|mut table| {
++                table.recalculate_size();
++                table
++            })
++            .unwrap_or_else(|| RoutingTable::new(id, None));
+         Self {
+             id,
+             next_transaction_id: AtomicU16::new(0),
+@@ -626,17 +640,26 @@ impl DhtState {
          self.inflight_by_transaction_id
              .insert(key, OutstandingRequest { done: tx });
          trace!("sending {message:?}");
@@ -84,7 +104,7 @@ index cb418f41..9e325c0e 100644
          match tokio::time::timeout(RESPONSE_TIMEOUT, rx).await {
              Ok(Ok(r)) => r.map(|r| {
                  trace!("received {r:?}");
-@@ -767,6 +780,20 @@ impl DhtState {
+@@ -767,6 +790,20 @@ impl DhtState {
          CompactNodeInfo::new_from_iter(it)
      }
  
@@ -105,7 +125,7 @@ index cb418f41..9e325c0e 100644
      fn on_received_message(
          self: &Arc<Self>,
          msg: Message<ByteBufOwned>,
-@@ -827,15 +854,11 @@ impl DhtState {
+@@ -827,15 +864,11 @@ impl DhtState {
                  self.get_table_for_addr(addr)
                      .write()
                      .mark_last_query(&req.id, now());
@@ -126,7 +146,7 @@ index cb418f41..9e325c0e 100644
              }
              MessageKind::AnnouncePeer(ann) => {
                  self.get_table_for_addr(addr)
-@@ -852,15 +875,11 @@ impl DhtState {
+@@ -852,15 +885,11 @@ impl DhtState {
                          ..Default::default()
                      }),
                  };
@@ -147,7 +167,7 @@ index cb418f41..9e325c0e 100644
              }
              MessageKind::GetPeersRequest(req) => {
                  let want = req
-@@ -885,15 +904,11 @@ impl DhtState {
+@@ -885,15 +914,11 @@ impl DhtState {
                          )),
                      }),
                  };
@@ -168,7 +188,7 @@ index cb418f41..9e325c0e 100644
              }
              MessageKind::FindNodeRequest(req) => {
                  let want = req
-@@ -914,15 +929,11 @@ impl DhtState {
+@@ -914,15 +939,11 @@ impl DhtState {
                          ..Default::default()
                      }),
                  };
@@ -189,7 +209,7 @@ index cb418f41..9e325c0e 100644
              }
              _ => unreachable!(),
          }
-@@ -1164,7 +1175,7 @@ impl DhtWorker {
+@@ -1164,7 +1185,7 @@ impl DhtWorker {
      async fn framer(
          &self,
          socket: &UdpSocket,
@@ -198,7 +218,7 @@ index cb418f41..9e325c0e 100644
          output_tx: Sender<(Message<ByteBufOwned>, SocketAddr)>,
      ) -> crate::Result<()> {
          let writer = async {
-@@ -1225,7 +1236,7 @@ impl DhtWorker {
+@@ -1225,7 +1246,7 @@ impl DhtWorker {
  
      async fn start(
          self,
@@ -207,7 +227,40 @@ index cb418f41..9e325c0e 100644
          bootstrap_addrs: &[String],
      ) -> crate::Result<()> {
          let (out_tx, mut out_rx) = channel(1);
-@@ -1345,7 +1356,7 @@ impl DhtState {
+@@ -1233,7 +1254,20 @@ impl DhtWorker {
+             .framer(&self.socket, in_rx, out_tx)
+             .instrument(debug_span!("dht_framer"));
+ 
+-        let bootstrap = self.bootstrap(bootstrap_addrs);
++        let bootstrap = async {
++            loop {
++                match self.bootstrap(bootstrap_addrs).await {
++                    Ok(()) => break,
++                    Err(e) => {
++                        // A persisted table and incoming DHT traffic remain useful
++                        // without bootstrap nodes. Keep the worker alive and retry
++                        // later rather than shutting down every DHT task.
++                        warn!("DHT bootstrap failed; retrying in 60 seconds: {e:#}");
++                        tokio::time::sleep(Duration::from_secs(60)).await;
++                    }
++                }
++            }
++        };
+         let mut bootstrap_done = false;
+ 
+         let response_reader = {
+@@ -1272,9 +1306,8 @@ impl DhtWorker {
+                 err = &mut framer => {
+                     return Error::task_finished(&"framer", err);
+                 },
+-                result = &mut bootstrap, if !bootstrap_done => {
++                _ = &mut bootstrap, if !bootstrap_done => {
+                     bootstrap_done = true;
+-                    result?;
+                 },
+                 err = &mut pinger_v4 => {
+                     return Error::task_finished(&"pinger_v4", err);
+@@ -1345,7 +1378,7 @@ impl DhtState {
  
              let token = config.cancellation_token.take().unwrap_or_default();
  
@@ -216,7 +269,7 @@ index cb418f41..9e325c0e 100644
              let state = Arc::new(Self::new_internal(
                  peer_id,
                  in_tx,
-@@ -1424,16 +1435,20 @@ impl FromSocketAddr for SocketAddrV6 {
+@@ -1424,16 +1457,21 @@ impl FromSocketAddr for SocketAddrV6 {
  mod tests {
      use std::{
          net::{Ipv4Addr, SocketAddr},
@@ -238,10 +291,11 @@ index cb418f41..9e325c0e 100644
 +        Dht, Error,
 +        bprotocol::{self, Message, MessageKind, PingRequest},
 +        peer_store::PeerStore,
++        routing_table::RoutingTable,
      };
  
      async fn start_dht(bootstrap_addr: SocketAddr) -> Dht {
-@@ -1498,4 +1513,48 @@ mod tests {
+@@ -1498,4 +1536,89 @@ mod tests {
          let _ = silent.send_to(&[0u8; 20_000], dht.listen_addr()).await;
          assert_answers_ping(&dht).await;
      }
@@ -257,6 +311,47 @@ index cb418f41..9e325c0e 100644
 +            },
 +            addr: (Ipv4Addr::LOCALHOST, 1234).into(),
 +        }
++    }
++
++    #[tokio::test]
++    async fn dht_answers_after_bootstrap_failure() {
++        let dht = DhtState::with_config(DhtConfig {
++            listen_addr: Some((Ipv4Addr::LOCALHOST, 0).into()),
++            bootstrap_addrs: Some(Vec::new()),
++            ..Default::default()
++        })
++        .await
++        .unwrap();
++
++        // Let the empty bootstrap round finish before checking the worker.
++        tokio::time::sleep(Duration::from_millis(50)).await;
++        assert_answers_ping(&dht).await;
++    }
++
++    #[test]
++    fn persisted_routing_table_size_is_recalculated() {
++        let id = Id20::new([0; 20]);
++        let mut table = RoutingTable::new(id, None);
++        table.add_node(Id20::new([1; 20]), (Ipv4Addr::LOCALHOST, 6881).into());
++
++        // Simulate a file written when replacing a bad node incorrectly
++        // incremented the stored counters.
++        let mut serialized = serde_json::to_value(&table).unwrap();
++        serialized["size"] = 750.into();
++        serialized["buckets"]["size"] = 750.into();
++        let table = serde_json::from_value(serialized).unwrap();
++
++        let (tx, _rx) = channel(1);
++        let state = DhtState::new_internal(
++            id,
++            tx,
++            Some(table),
++            None,
++            (Ipv4Addr::LOCALHOST, 1234).into(),
++            PeerStore::new(id),
++            CancellationToken::new(),
++        );
++        assert_eq!(state.stats().routing_table_size, 1);
 +    }
 +
 +    #[test]
@@ -290,3 +385,95 @@ index cb418f41..9e325c0e 100644
 +        ));
 +    }
  }
+diff --git a/src/routing_table.rs b/src/routing_table.rs
+index 1107105..ae8bfbc 100644
+--- a/src/routing_table.rs
++++ b/src/routing_table.rs
+@@ -492,6 +492,14 @@ impl RoutingTable {
+     pub fn len(&self) -> usize {
+         self.size
+     }
++
++    /// Repair counters written by versions that counted bad-node replacements
++    /// as additions. Both counters must match the actual number of stored nodes.
++    pub(crate) fn recalculate_size(&mut self) {
++        self.size = self.iter().count();
++        self.buckets.size = self.size;
++    }
++
+     pub fn sorted_by_distance_from(&self, id: Id20, now: Instant) -> Vec<&RoutingTableNode> {
+         let mut result = Vec::with_capacity(self.size);
+         for node in self.buckets.iter() {
+@@ -520,13 +528,13 @@ impl RoutingTable {
+ 
+     pub fn add_node(&mut self, id: Id20, addr: SocketAddr) -> InsertResult {
+         let res = self.buckets.add_node(&self.id, id, addr);
+-        let replaced = match &res {
+-            InsertResult::WasExisting => false,
+-            InsertResult::ReplacedBad(..) => true,
++        let added = match &res {
++            InsertResult::WasExisting | InsertResult::ReplacedBad(_) | InsertResult::Ignored => {
++                false
++            }
+             InsertResult::Added => true,
+-            InsertResult::Ignored => false,
+         };
+-        if replaced {
++        if added {
+             self.size += 1;
+         }
+         res
+@@ -582,7 +590,7 @@ mod tests {
+ 
+     use crate::routing_table::compute_split_start_end;
+ 
+-    use super::{RoutingTable, generate_random_id};
++    use super::{InsertResult, NodeStatus, RoutingTable, generate_random_id};
+ 
+     #[test]
+     fn compute_split_start_end_root() {
+@@ -666,6 +674,44 @@ mod tests {
+         rtable
+     }
+ 
++    #[test]
++    fn recalculate_size_repairs_legacy_persisted_counts() {
++        let mut table = generate_table(Some(10));
++        let actual = table.iter().count();
++        table.size = 750;
++        table.buckets.size = 750;
++
++        table.recalculate_size();
++
++        assert_eq!(table.len(), actual);
++        assert_eq!(table.buckets.size, actual);
++    }
++
++    #[test]
++    fn replacing_bad_node_does_not_increase_size() {
++        let self_id = Id20::new([0; 20]);
++        let old_id = Id20::new([1; 20]);
++        let new_id = Id20::new([2; 20]);
++        let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 6881);
++        let mut table = RoutingTable::new(self_id, None);
++        table.add_node(old_id, addr);
++        table.mark_outgoing_request(&old_id, Instant::now());
++        table.mark_error(&old_id);
++        table.mark_error(&old_id);
++        assert!(matches!(
++            table.iter().next().unwrap().status(Instant::now()),
++            NodeStatus::Bad
++        ));
++
++        assert!(matches!(
++            table.add_node(new_id, addr),
++            InsertResult::ReplacedBad(_)
++        ));
++        assert_eq!(table.len(), 1);
++        assert_eq!(table.iter().count(), 1);
++        assert_eq!(table.buckets.size, 1);
++    }
++
+     #[test]
+     fn test_iter_is_ordered() {
+         let table = generate_table(None);
