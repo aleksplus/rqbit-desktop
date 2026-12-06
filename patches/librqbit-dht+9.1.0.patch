@@ -1,5 +1,5 @@
 diff --git a/src/dht.rs b/src/dht.rs
-index cb418f4..851f8b4 100644
+index cb418f4..024e960 100644
 --- a/src/dht.rs
 +++ b/src/dht.rs
 @@ -38,7 +38,7 @@ use librqbit_dualstack_sockets::{BindDevice, UdpSocket};
@@ -11,18 +11,39 @@ index cb418f4..851f8b4 100644
  
  use tokio_util::sync::CancellationToken;
  use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
-@@ -60,6 +60,10 @@ struct OutstandingRequest {
+@@ -60,6 +60,31 @@ struct OutstandingRequest {
      done: tokio::sync::oneshot::Sender<crate::Result<ResponseOrError>>,
  }
  
 +/// Maximum outbound datagrams buffered for the framer. Beyond this, tracked
 +/// requests apply backpressure and best-effort responses are dropped.
 +const WORKER_CHANNEL_CAPACITY: usize = 1024;
++/// Per recursive lookup loop. Each queued future is large, and every future
++/// waits on the shared rate limiter before its request timeout starts.
++const MAX_INFLIGHT_RECURSIVE_REQUESTS: usize = 64;
++/// Discoveries waiting for an in-flight slot. Excess nodes are dropped: roots
++/// are re-queried periodically, so dropping under overload does not stop DHT.
++const MAX_PENDING_RECURSIVE_NODES: usize = 256;
++
++type PendingNode = (Option<Id20>, SocketAddr, usize);
++
++/// Queue a rediscovered node without waiting. Waiting here could deadlock a
++/// completed request against a full FuturesUnordered that needs it to finish.
++fn queue_node(tx: &Sender<PendingNode>, node: PendingNode) -> crate::Result<()> {
++    match tx.try_send(node) {
++        Ok(()) => Ok(()),
++        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
++            trace!("dropping DHT node rediscovery: pending queue is full");
++            Ok(())
++        }
++        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(Error::ReceiverDead),
++    }
++}
 +
  pub struct WorkerSendRequest {
      // If this is set, we are tracking the response in inflight_by_transaction_id
      our_tid: Option<u16>,
-@@ -149,7 +153,7 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksGetPeers {
+@@ -149,7 +174,7 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksGetPeers {
              addr,
          );
  
@@ -31,7 +52,85 @@ index cb418f4..851f8b4 100644
              our_tid: Some(tid),
              message,
              addr,
-@@ -585,7 +589,7 @@ pub struct DhtState {
+@@ -193,7 +218,7 @@ struct RecursiveRequest<C: RecursiveRequestCallbacks> {
+     dht: Arc<DhtState>,
+     useful_nodes: RwLock<Vec<MaybeUsefulNode>>,
+     peer_tx: tokio::sync::mpsc::UnboundedSender<SocketAddr>,
+-    node_tx: tokio::sync::mpsc::UnboundedSender<(Option<Id20>, SocketAddr, usize)>,
++    node_tx: Sender<PendingNode>,
+     callbacks: C,
+ }
+ 
+@@ -207,7 +232,7 @@ impl RequestPeersStream {
+     fn new(dht: Arc<DhtState>, info_hash: Id20, announce_port: Option<u16>) -> Self {
+         let (peer_tx, peer_rx) = unbounded_channel();
+         let make = |is_v4: bool, dht: Arc<DhtState>, peer_tx: UnboundedSender<SocketAddr>| {
+-            let (node_tx, node_rx) = unbounded_channel();
++            let (node_tx, node_rx) = channel(MAX_PENDING_RECURSIVE_NODES);
+             let rp = Arc::new(RecursiveRequest {
+                 max_depth: 4,
+                 info_hash,
+@@ -264,7 +289,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
+         target: Id20,
+         addrs: impl Iterator<Item = SocketAddr>,
+     ) -> crate::Result<()> {
+-        let (node_tx, mut node_rx) = unbounded_channel();
++        let (node_tx, mut node_rx) = channel(MAX_PENDING_RECURSIVE_NODES);
+         let req = RecursiveRequest {
+             max_depth: 4,
+             info_hash: target,
+@@ -305,7 +330,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
+             tokio::select! {
+                 biased;
+ 
+-                r = node_rx.recv() => {
++                r = node_rx.recv(), if futs.len() < MAX_INFLIGHT_RECURSIVE_REQUESTS => {
+                     let (id, addr, depth) = r.unwrap();
+                     futs.push(request_one(id, addr, depth))
+                 },
+@@ -338,7 +363,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
+ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
+     fn request_peers_forever(
+         self: &Arc<Self>,
+-        mut node_rx: tokio::sync::mpsc::UnboundedReceiver<(Option<Id20>, SocketAddr, usize)>,
++        mut node_rx: tokio::sync::mpsc::Receiver<PendingNode>,
+         is_v4: bool,
+     ) -> tokio::task::JoinHandle<()> {
+         let this = self.clone();
+@@ -372,7 +397,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
+                 let mut futs = FuturesUnordered::new();
+                 loop {
+                     tokio::select! {
+-                        addr = node_rx.recv() => {
++                        addr = node_rx.recv(), if futs.len() < MAX_INFLIGHT_RECURSIVE_REQUESTS => {
+                             let (id, addr, depth) = addr.unwrap();
+                             futs.push(
+                                 this.request_one(id, addr, depth)
+@@ -405,10 +430,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
+             .take(8)
+         {
+             count += 1;
+-            self.node_tx
+-                .send((Some(id), addr, 0))
+-                .ok()
+-                .ok_or(Error::DhtDead)?;
++            queue_node(&self.node_tx, (Some(id), addr, 0))?;
+         }
+ 
+         Ok(count)
+@@ -476,10 +498,7 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
+                 should_request, node.id, node.addr, depth, self.max_depth
+             );
+             if should_request {
+-                self.node_tx
+-                    .send((Some(node.id), node.addr, depth + 1))
+-                    .ok()
+-                    .ok_or(Error::ReceiverDead)?;
++                queue_node(&self.node_tx, (Some(node.id), node.addr, depth + 1))?;
+             }
+         }
+         Ok(())
+@@ -585,7 +604,7 @@ pub struct DhtState {
      // Sending requests to the worker.
      rate_limiter: RateLimiter,
      // This is to send raw messages
@@ -40,7 +139,7 @@ index cb418f4..851f8b4 100644
  
      cancellation_token: CancellationToken,
  
-@@ -595,15 +599,25 @@ pub struct DhtState {
+@@ -595,15 +614,25 @@ pub struct DhtState {
  impl DhtState {
      fn new_internal(
          id: Id20,
@@ -69,7 +168,7 @@ index cb418f4..851f8b4 100644
          Self {
              id,
              next_transaction_id: AtomicU16::new(0),
-@@ -626,17 +640,26 @@ impl DhtState {
+@@ -626,17 +655,26 @@ impl DhtState {
          self.inflight_by_transaction_id
              .insert(key, OutstandingRequest { done: tx });
          trace!("sending {message:?}");
@@ -104,7 +203,7 @@ index cb418f4..851f8b4 100644
          match tokio::time::timeout(RESPONSE_TIMEOUT, rx).await {
              Ok(Ok(r)) => r.map(|r| {
                  trace!("received {r:?}");
-@@ -767,6 +790,20 @@ impl DhtState {
+@@ -767,6 +805,20 @@ impl DhtState {
          CompactNodeInfo::new_from_iter(it)
      }
  
@@ -125,7 +224,7 @@ index cb418f4..851f8b4 100644
      fn on_received_message(
          self: &Arc<Self>,
          msg: Message<ByteBufOwned>,
-@@ -827,15 +864,11 @@ impl DhtState {
+@@ -827,15 +879,11 @@ impl DhtState {
                  self.get_table_for_addr(addr)
                      .write()
                      .mark_last_query(&req.id, now());
@@ -146,7 +245,7 @@ index cb418f4..851f8b4 100644
              }
              MessageKind::AnnouncePeer(ann) => {
                  self.get_table_for_addr(addr)
-@@ -852,15 +885,11 @@ impl DhtState {
+@@ -852,15 +900,11 @@ impl DhtState {
                          ..Default::default()
                      }),
                  };
@@ -167,7 +266,7 @@ index cb418f4..851f8b4 100644
              }
              MessageKind::GetPeersRequest(req) => {
                  let want = req
-@@ -885,15 +914,11 @@ impl DhtState {
+@@ -885,15 +929,11 @@ impl DhtState {
                          )),
                      }),
                  };
@@ -188,7 +287,7 @@ index cb418f4..851f8b4 100644
              }
              MessageKind::FindNodeRequest(req) => {
                  let want = req
-@@ -914,15 +939,11 @@ impl DhtState {
+@@ -914,15 +954,11 @@ impl DhtState {
                          ..Default::default()
                      }),
                  };
@@ -209,7 +308,7 @@ index cb418f4..851f8b4 100644
              }
              _ => unreachable!(),
          }
-@@ -1164,7 +1185,7 @@ impl DhtWorker {
+@@ -1164,7 +1200,7 @@ impl DhtWorker {
      async fn framer(
          &self,
          socket: &UdpSocket,
@@ -218,7 +317,7 @@ index cb418f4..851f8b4 100644
          output_tx: Sender<(Message<ByteBufOwned>, SocketAddr)>,
      ) -> crate::Result<()> {
          let writer = async {
-@@ -1225,7 +1246,7 @@ impl DhtWorker {
+@@ -1225,7 +1261,7 @@ impl DhtWorker {
  
      async fn start(
          self,
@@ -227,7 +326,7 @@ index cb418f4..851f8b4 100644
          bootstrap_addrs: &[String],
      ) -> crate::Result<()> {
          let (out_tx, mut out_rx) = channel(1);
-@@ -1233,7 +1254,20 @@ impl DhtWorker {
+@@ -1233,7 +1269,20 @@ impl DhtWorker {
              .framer(&self.socket, in_rx, out_tx)
              .instrument(debug_span!("dht_framer"));
  
@@ -249,7 +348,7 @@ index cb418f4..851f8b4 100644
          let mut bootstrap_done = false;
  
          let response_reader = {
-@@ -1272,9 +1306,8 @@ impl DhtWorker {
+@@ -1272,9 +1321,8 @@ impl DhtWorker {
                  err = &mut framer => {
                      return Error::task_finished(&"framer", err);
                  },
@@ -260,7 +359,7 @@ index cb418f4..851f8b4 100644
                  },
                  err = &mut pinger_v4 => {
                      return Error::task_finished(&"pinger_v4", err);
-@@ -1345,7 +1378,7 @@ impl DhtState {
+@@ -1345,7 +1393,7 @@ impl DhtState {
  
              let token = config.cancellation_token.take().unwrap_or_default();
  
@@ -269,7 +368,7 @@ index cb418f4..851f8b4 100644
              let state = Arc::new(Self::new_internal(
                  peer_id,
                  in_tx,
-@@ -1424,16 +1457,21 @@ impl FromSocketAddr for SocketAddrV6 {
+@@ -1424,16 +1472,24 @@ impl FromSocketAddr for SocketAddrV6 {
  mod tests {
      use std::{
          net::{Ipv4Addr, SocketAddr},
@@ -284,7 +383,10 @@ index cb418f4..851f8b4 100644
 +    use tokio_util::sync::CancellationToken;
  
 -    use super::{DhtConfig, DhtState};
-+    use super::{DhtConfig, DhtState, WORKER_CHANNEL_CAPACITY, WorkerSendRequest};
++    use super::{
++        DhtConfig, DhtState, MAX_PENDING_RECURSIVE_NODES, WORKER_CHANNEL_CAPACITY,
++        WorkerSendRequest, queue_node,
++    };
      use crate::{
 -        Dht,
 -        bprotocol::{self, MessageKind},
@@ -295,7 +397,7 @@ index cb418f4..851f8b4 100644
      };
  
      async fn start_dht(bootstrap_addr: SocketAddr) -> Dht {
-@@ -1498,4 +1536,89 @@ mod tests {
+@@ -1498,4 +1554,107 @@ mod tests {
          let _ = silent.send_to(&[0u8; 20_000], dht.listen_addr()).await;
          assert_answers_ping(&dht).await;
      }
@@ -352,6 +454,24 @@ index cb418f4..851f8b4 100644
 +            CancellationToken::new(),
 +        );
 +        assert_eq!(state.stats().routing_table_size, 1);
++    }
++
++    #[test]
++    fn recursive_discovery_queue_is_bounded() {
++        let (tx, mut rx) = channel(MAX_PENDING_RECURSIVE_NODES);
++        let node = (None, SocketAddr::from((Ipv4Addr::LOCALHOST, 6881)), 0);
++        for _ in 0..MAX_PENDING_RECURSIVE_NODES {
++            queue_node(&tx, node).unwrap();
++        }
++        // A full queue drops a rediscovery rather than allocating without bound.
++        queue_node(&tx, node).unwrap();
++        for _ in 0..MAX_PENDING_RECURSIVE_NODES {
++            rx.try_recv().unwrap();
++        }
++        assert!(rx.try_recv().is_err());
++
++        drop(rx);
++        assert!(matches!(queue_node(&tx, node), Err(Error::ReceiverDead)));
 +    }
 +
 +    #[test]

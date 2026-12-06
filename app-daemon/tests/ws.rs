@@ -284,6 +284,39 @@ async fn websocket_roundtrip() {
 
 use app_daemon::server;
 
+/// A socket that disconnects before subscribing must still cancel its sampler
+/// and writer. Otherwise both tasks wait forever and retain the whole Api.
+#[tokio::test]
+async fn websocket_disconnect_without_subscription_releases_api() {
+    let api = quiet_api().await;
+    let api_weak = Arc::downgrade(&api);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = app_daemon::server::router(
+        app_daemon::server::ApiSlot::new(api),
+        None,
+        None,
+        None,
+        None,
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (ws, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    drop(ws);
+    server.abort();
+    let _ = server.await;
+
+    for _ in 0..100 {
+        if api_weak.upgrade().is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("disconnected WebSocket retained its Api");
+}
+
 /// Session settings requests: without a backend they answer BadRequest; with
 /// one, Get/Set route through it unchanged.
 #[tokio::test]

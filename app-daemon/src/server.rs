@@ -287,6 +287,7 @@ pub async fn run_connection(
     });
 
     let state = Arc::new(parking_lot::Mutex::new(ConnState::default()));
+    let mut background_tasks = Vec::new();
 
     // Push sampler: session-level list + stats, change-diffed.
     {
@@ -295,7 +296,7 @@ pub async fn run_connection(
         let columns = columns.clone();
         let artwork = artwork.clone();
         let tx = tx.clone();
-        tokio::spawn(async move {
+        background_tasks.push(tokio::spawn(async move {
             let mut interval = tokio::time::interval(PUSH_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_list: Vec<u8> = Vec::new();
@@ -357,7 +358,7 @@ pub async fn run_connection(
                     }
                 }
             }
-        });
+        }));
     }
 
     // Log forwarder: subscribes to the session-wide log broadcast and
@@ -366,7 +367,7 @@ pub async fn run_connection(
         let state = state.clone();
         let tx = tx.clone();
         let mut log_rx: broadcast::Receiver<bytes::Bytes> = line_broadcast.subscribe();
-        tokio::spawn(async move {
+        background_tasks.push(tokio::spawn(async move {
             loop {
                 match log_rx.recv().await {
                     Ok(bytes) => {
@@ -394,7 +395,7 @@ pub async fn run_connection(
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-        });
+        }));
     }
 
     // Reader loop: decode client frames and dispatch.
@@ -457,9 +458,16 @@ pub async fn run_connection(
         }
     }
 
-    // Dropping `tx` ends the writer; the spawned push tasks exit when `tx`
-    // sends start failing.
+    // Dropping our sender and cancelling every cloned sender closes the
+    // writer's queue. Join the tasks so no detached sampler/log forwarder can
+    // retain the ApiSlot (and potentially a replaced session) after disconnect.
     drop(tx);
+    for task in &background_tasks {
+        task.abort();
+    }
+    for task in background_tasks {
+        let _ = task.await;
+    }
     let _ = writer.await;
 }
 
