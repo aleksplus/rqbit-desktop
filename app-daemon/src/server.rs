@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket};
+use bytes::Bytes;
 use futures::{SinkExt as _, StreamExt as _};
 use librqbit::Api;
 use librqbit::api::{ApiTorrentListOpts, PeerStatsFilter, PeerStatsFilterState};
@@ -24,13 +25,70 @@ use rqbit_protocol::{
     AddSource, ClientMessage, CustomColumnsState, PushUpdate, Request, ResponsePayload,
     ServerMessage,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::artwork::ArtworkProvider;
 use crate::columns::ColumnsProvider;
 
 /// How often subscribed state is sampled for pushes.
 const PUSH_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Maximum number of outbound frames buffered for one client. When a slow or
+/// stalled client fills this queue, the connection is disconnected rather
+/// than allowed to buffer unboundedly.
+const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+
+/// How often the server sends a WebSocket Ping to probe an idle client.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How long without any inbound frame (a transport Pong, request, or protocol
+/// Ping) before a silent client is treated as half-open and disconnected.
+const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Maximum time to write a single frame before disconnecting a stalled client.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Per-connection buffering and liveness limits. [`Default`] is used in
+/// production; tests can shorten the timeouts and shrink the queue.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectionLimits {
+    pub outbound_capacity: usize,
+    pub heartbeat_interval: Duration,
+    pub client_idle_timeout: Duration,
+    pub write_timeout: Duration,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            outbound_capacity: OUTBOUND_QUEUE_CAPACITY,
+            heartbeat_interval: HEARTBEAT_INTERVAL,
+            client_idle_timeout: CLIENT_IDLE_TIMEOUT,
+            write_timeout: WRITE_TIMEOUT,
+        }
+    }
+}
+
+/// Enqueue an outbound frame without blocking. If the bounded queue is full,
+/// the client is too slow: signal shutdown so the connection is torn down
+/// instead of buffering unboundedly or silently dropping stateful frames
+/// (responses and change-diffed pushes cannot be skipped without losing sync).
+fn enqueue_outbound(
+    tx: &mpsc::Sender<WsMessage>,
+    shutdown: &watch::Sender<bool>,
+    msg: WsMessage,
+) -> bool {
+    match tx.try_send(msg) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::debug!("websocket outbound queue full; disconnecting slow client");
+            shutdown.send_replace(true);
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
 
 /// Execute one request against the Api, decorating list/details responses
 /// with hook-provided custom column values and resolved artwork when the
@@ -274,15 +332,66 @@ pub async fn run_connection(
     artwork: Option<Arc<ArtworkProvider>>,
     settings: Option<Arc<dyn SessionSettingsBackend>>,
 ) {
-    let (mut ws_sender, mut ws_receiver) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<WsMessage>();
+    run_connection_with_limits(
+        socket,
+        api,
+        line_broadcast,
+        columns,
+        artwork,
+        settings,
+        ConnectionLimits::default(),
+    )
+    .await;
+}
 
-    // Writer task: serialize all outgoing frames through one queue.
-    let writer = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if ws_sender.send(msg).await.is_err() {
-                break;
+/// [`run_connection`] with explicit buffering and liveness limits.
+#[doc(hidden)]
+pub async fn run_connection_with_limits(
+    socket: WebSocket,
+    api: ApiSlot,
+    line_broadcast: Option<LineBroadcast>,
+    columns: Option<Arc<ColumnsProvider>>,
+    artwork: Option<Arc<ArtworkProvider>>,
+    settings: Option<Arc<dyn SessionSettingsBackend>>,
+    limits: ConnectionLimits,
+) {
+    let (mut ws_sender, mut ws_receiver) = socket.split();
+    let (tx, mut rx) = mpsc::channel::<WsMessage>(limits.outbound_capacity.max(1));
+    let (shutdown, mut shutdown_rx) = watch::channel(false);
+
+    // Writer task: serialize all outgoing frames through the bounded queue.
+    // A write error or a stalled socket disconnects the client promptly.
+    let writer = tokio::spawn({
+        let mut shutdown_rx = shutdown_rx.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => break,
+                    msg = rx.recv() => match msg {
+                        Some(msg) => msg,
+                        None => break,
+                    },
+                };
+                let sent = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => break,
+                    res = tokio::time::timeout(limits.write_timeout, ws_sender.send(msg)) => res,
+                };
+                match sent {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::debug!(error = %e, "websocket write failed");
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::debug!("websocket write timed out; disconnecting stalled client");
+                        break;
+                    }
+                }
             }
+            shutdown.send_replace(true);
         }
     });
 
@@ -296,6 +405,7 @@ pub async fn run_connection(
         let columns = columns.clone();
         let artwork = artwork.clone();
         let tx = tx.clone();
+        let shutdown = shutdown.clone();
         background_tasks.push(tokio::spawn(async move {
             let mut interval = tokio::time::interval(PUSH_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -327,7 +437,7 @@ pub async fn run_connection(
                 )) && bytes != last_list
                 {
                     last_list = bytes.clone();
-                    if tx.send(WsMessage::Binary(bytes.into())).is_err() {
+                    if !enqueue_outbound(&tx, &shutdown, WsMessage::Binary(bytes.into())) {
                         break;
                     }
                 }
@@ -337,7 +447,7 @@ pub async fn run_connection(
                 )) && bytes != last_stats
                 {
                     last_stats = bytes.clone();
-                    if tx.send(WsMessage::Binary(bytes.into())).is_err() {
+                    if !enqueue_outbound(&tx, &shutdown, WsMessage::Binary(bytes.into())) {
                         break;
                     }
                 }
@@ -352,7 +462,7 @@ pub async fn run_connection(
                     )) && bytes != last_columns
                     {
                         last_columns = bytes.clone();
-                        if tx.send(WsMessage::Binary(bytes.into())).is_err() {
+                        if !enqueue_outbound(&tx, &shutdown, WsMessage::Binary(bytes.into())) {
                             break;
                         }
                     }
@@ -366,6 +476,7 @@ pub async fn run_connection(
     if let Some(line_broadcast) = line_broadcast {
         let state = state.clone();
         let tx = tx.clone();
+        let shutdown = shutdown.clone();
         let mut log_rx: broadcast::Receiver<bytes::Bytes> = line_broadcast.subscribe();
         background_tasks.push(tokio::spawn(async move {
             loop {
@@ -376,7 +487,7 @@ pub async fn run_connection(
                                 PushUpdate::LogLines(bytes.to_vec()),
                             ))
                             .unwrap_or_default();
-                            if tx.send(WsMessage::Binary(frame.into())).is_err() {
+                            if !enqueue_outbound(&tx, &shutdown, WsMessage::Binary(frame.into())) {
                                 break;
                             }
                         }
@@ -389,7 +500,9 @@ pub async fn run_connection(
                                 PushUpdate::LogLines(marker),
                             ))
                             .unwrap_or_default();
-                            let _ = tx.send(WsMessage::Binary(frame.into()));
+                            if !enqueue_outbound(&tx, &shutdown, WsMessage::Binary(frame.into())) {
+                                break;
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -398,12 +511,49 @@ pub async fn run_connection(
         }));
     }
 
-    // Reader loop: decode client frames and dispatch.
-    while let Some(Ok(msg)) = ws_receiver.next().await {
+    // Reader loop: decode client frames and dispatch, probing idle clients
+    // with transport-level Pings so half-open connections don't linger.
+    let mut heartbeat =
+        tokio::time::interval(limits.heartbeat_interval.max(Duration::from_millis(1)));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick: the first probe goes out one full
+    // heartbeat interval after connect.
+    heartbeat.tick().await;
+    let mut last_seen = tokio::time::Instant::now();
+
+    loop {
+        let idle_deadline = tokio::time::sleep_until(last_seen + limits.client_idle_timeout);
+        tokio::pin!(idle_deadline);
+        let msg = tokio::select! {
+            biased;
+            next = ws_receiver.next() => match next {
+                Some(Ok(msg)) => msg,
+                Some(Err(e)) => {
+                    tracing::debug!(error = %e, "websocket read failed");
+                    break;
+                }
+                None => break,
+            },
+            _ = &mut idle_deadline => {
+                tracing::debug!("websocket client idle timeout; disconnecting half-open client");
+                break;
+            }
+            _ = heartbeat.tick() => {
+                if !enqueue_outbound(&tx, &shutdown, WsMessage::Ping(Bytes::new())) {
+                    break;
+                }
+                continue;
+            }
+            _ = shutdown_rx.changed() => break,
+        };
+        last_seen = tokio::time::Instant::now();
+
         let data = match msg {
             WsMessage::Binary(data) => data,
             WsMessage::Close(_) => break,
-            _ => continue, // text / ping / pong: unused by this protocol
+            // Transport Ping/Pong and text frames carry no protocol payload;
+            // tungstenite automatically answers transport Pings.
+            _ => continue,
         };
         let msg = match codec::decode_client(&data) {
             Ok(msg) => msg,
@@ -432,7 +582,7 @@ pub async fn run_connection(
                         })
                         .expect("error frame encoding cannot fail")
                     });
-                if tx.send(WsMessage::Binary(frame.into())).is_err() {
+                if !enqueue_outbound(&tx, &shutdown, WsMessage::Binary(frame.into())) {
                     break;
                 }
             }
@@ -451,7 +601,7 @@ pub async fn run_connection(
             ClientMessage::SubscribeLogs(v) => state.lock().logs = v,
             ClientMessage::Ping => {
                 let frame = codec::encode_server(&ServerMessage::Pong).unwrap_or_default();
-                if tx.send(WsMessage::Binary(frame.into())).is_err() {
+                if !enqueue_outbound(&tx, &shutdown, WsMessage::Binary(frame.into())) {
                     break;
                 }
             }
@@ -461,6 +611,7 @@ pub async fn run_connection(
     // Dropping our sender and cancelling every cloned sender closes the
     // writer's queue. Join the tasks so no detached sampler/log forwarder can
     // retain the ApiSlot (and potentially a replaced session) after disconnect.
+    shutdown.send_replace(true);
     drop(tx);
     for task in &background_tasks {
         task.abort();
@@ -550,4 +701,48 @@ async fn ws_route(
     upgrade.on_upgrade(move |socket| {
         run_connection(socket, api, line_broadcast, columns, artwork, settings)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The outbound queue is strictly bounded: filling it to capacity is
+    /// fine, and the next frame signals connection shutdown instead of
+    /// growing the buffer or blocking a producer.
+    #[tokio::test]
+    async fn outbound_queue_full_triggers_shutdown() {
+        let (tx, rx) = mpsc::channel::<WsMessage>(2);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+
+        assert!(enqueue_outbound(
+            &tx,
+            &shutdown,
+            WsMessage::Ping(Bytes::new())
+        ));
+        assert!(enqueue_outbound(
+            &tx,
+            &shutdown,
+            WsMessage::Pong(Bytes::new())
+        ));
+        assert!(!shutdown_rx.has_changed().unwrap());
+
+        assert!(!enqueue_outbound(
+            &tx,
+            &shutdown,
+            WsMessage::Ping(Bytes::new())
+        ));
+        assert!(shutdown_rx.has_changed().unwrap());
+        assert!(*shutdown_rx.borrow());
+
+        // Once the connection is torn down, enqueueing is a clean no-op.
+        drop(rx);
+        let (tx, rx) = mpsc::channel::<WsMessage>(1);
+        drop(rx);
+        assert!(!enqueue_outbound(
+            &tx,
+            &shutdown,
+            WsMessage::Ping(Bytes::new())
+        ));
+    }
 }

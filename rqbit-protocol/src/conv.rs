@@ -16,15 +16,18 @@ use librqbit::api::{
     PeerStatsSnapshot as LibrqbitPeerStatsSnapshot, TorrentDetailsResponse, TorrentIdOrHash,
     TorrentListResponse,
 };
-use librqbit::dht::DhtStats as LibrqbitDhtStats;
+use librqbit::dht::{
+    DhtStats as LibrqbitDhtStats, RoutingTableHealth as LibrqbitRoutingTableHealth,
+};
 use librqbit::session_stats::snapshot::SessionStatsSnapshot;
 use librqbit::{TorrentStats as LibrqbitTorrentStats, TorrentStatsState};
 
 use crate::error::{ProtoError, ProtoErrorKind};
 use crate::messages::{AddSource, TorrentId};
 use crate::types::{
-    ApiAddTorrent, ConnKind, DhtStats, LiveStats, PeerEntry, PeerStats, PeerStatsSnapshot,
-    SessionStats, Speed, TorrentDetails, TorrentFile, TorrentList, TorrentState, TorrentStats,
+    ApiAddTorrent, ConnKind, DhtStats, DhtTableHealth, LiveStats, PeerEntry, PeerStats,
+    PeerStatsSnapshot, SessionStats, Speed, TorrentDetails, TorrentFile, TorrentList, TorrentState,
+    TorrentStats,
 };
 
 // --- ids ---
@@ -230,11 +233,36 @@ impl From<&LibrqbitPeerStatsSnapshot> for PeerStatsSnapshot {
 
 // --- dht ---
 
+impl From<&LibrqbitRoutingTableHealth> for DhtTableHealth {
+    fn from(s: &LibrqbitRoutingTableHealth) -> Self {
+        DhtTableHealth {
+            good: s.good as u64,
+            questionable: s.questionable as u64,
+            bad: s.bad as u64,
+            unknown: s.unknown as u64,
+        }
+    }
+}
+
 impl From<&LibrqbitDhtStats> for DhtStats {
     fn from(s: &LibrqbitDhtStats) -> Self {
         DhtStats {
             routing_table_size: s.routing_table_size as u64,
             routing_table_size_v6: s.routing_table_size_v6 as u64,
+            routing_table_health_v4: DhtTableHealth::from(&s.routing_table_health_v4),
+            routing_table_health_v6: DhtTableHealth::from(&s.routing_table_health_v6),
+            worker_running: Some(s.worker_running),
+            worker_restarts: s.worker_restarts,
+            last_error: s.last_error.clone(),
+            last_error_seconds_ago: s.last_error_seconds_ago,
+            last_successful_response_seconds_ago: s.last_successful_response_seconds_ago,
+            worker_queue_depth: s.worker_queue_depth as u64,
+            requests_total: s.requests_total,
+            request_timeouts_total: s.request_timeouts_total,
+            dropped_nodes_total: s.dropped_nodes_total,
+            dropped_responses_total: s.dropped_responses_total,
+            dropped_announces_total: s.dropped_announces_total,
+            rate_limiter_wait_micros_total: s.rate_limiter_wait_micros_total,
         }
     }
 }

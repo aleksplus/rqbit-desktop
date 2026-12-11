@@ -114,6 +114,55 @@ async fn spawn_server() -> String {
     format!("ws://{addr}/ws")
 }
 
+/// Spawn a `/ws` route backed by `run_connection_with_limits` so tests can
+/// exercise backpressure and heartbeat timeouts in milliseconds.
+async fn spawn_limited_server(
+    api: Arc<Api>,
+    line_broadcast: Option<librqbit::tracing_subscriber_config_utils::LineBroadcast>,
+    limits: server::ConnectionLimits,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    use axum::extract::{State, ws::WebSocketUpgrade};
+    use axum::routing::get;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = (server::ApiSlot::new(api), line_broadcast, limits);
+    let app = axum::Router::new()
+        .route(
+            "/ws",
+            get(
+                |State((api, line_broadcast, limits)): State<_>,
+                 upgrade: WebSocketUpgrade| async move {
+                    upgrade.on_upgrade(move |socket| {
+                        server::run_connection_with_limits(
+                            socket,
+                            api,
+                            line_broadcast,
+                            None,
+                            None,
+                            None,
+                            limits,
+                        )
+                    })
+                },
+            ),
+        )
+        .with_state(state);
+    let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, handle)
+}
+
+async fn wait_until_released(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cond()
+}
+
 async fn spawn_server_addr() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let api = quiet_api().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -442,4 +491,214 @@ async fn daemon_settings_backend_rebuilds_session() {
     assert_eq!(api.session().default_output_folder(), new_folder);
 
     daemon.api.get().session().stop().await;
+}
+
+/// A client that completes the WebSocket handshake and then goes silent
+/// (never answering transport Pings, like a half-open peer) must be probed
+/// and disconnected once the idle deadline passes, releasing its Api.
+#[tokio::test]
+async fn websocket_half_open_client_is_disconnected() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let api = quiet_api().await;
+    let api_weak = Arc::downgrade(&api);
+    let (addr, server) = spawn_limited_server(
+        api,
+        None,
+        server::ConnectionLimits {
+            outbound_capacity: 8,
+            heartbeat_interval: Duration::from_millis(20),
+            client_idle_timeout: Duration::from_millis(60),
+            write_timeout: Duration::from_millis(50),
+        },
+    )
+    .await;
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head);
+    assert!(head.starts_with("HTTP/1.1 101"), "handshake failed: {head}");
+
+    // Hold the raw socket open without answering Pings; the server must close
+    // it (EOF or reset) rather than leaving the connection half-open.
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match stream.read(&mut byte).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => continue, // drain the server's transport Pings
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "half-open client was not disconnected");
+    server.abort();
+    let _ = server.await;
+    assert!(
+        wait_until_released(Duration::from_secs(1), || api_weak.upgrade().is_none()).await,
+        "half-open WebSocket retained its Api"
+    );
+}
+
+/// A responsive client (answering transport Pings and sending protocol Pings)
+/// stays connected across multiple heartbeat/idle windows, and protocol-level
+/// Ping→Pong remains intact alongside transport Ping/Pong.
+#[tokio::test]
+async fn websocket_responsive_client_survives_heartbeats() {
+    let api = quiet_api().await;
+    let (addr, server) = spawn_limited_server(
+        api,
+        None,
+        server::ConnectionLimits {
+            outbound_capacity: 8,
+            heartbeat_interval: Duration::from_millis(20),
+            client_idle_timeout: Duration::from_millis(80),
+            write_timeout: Duration::from_secs(1),
+        },
+    )
+    .await;
+
+    let (ws, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    let (mut write, mut read) = ws.split();
+
+    let mut transport_pings = 0u32;
+    let mut protocol_pong = false;
+    let mut sent_protocol_ping = false;
+    let started = tokio::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(250) {
+        let next = tokio::time::timeout(Duration::from_millis(150), read.next())
+            .await
+            .expect("responsive client was disconnected by idle timeout")
+            .expect("websocket stream ended unexpectedly")
+            .expect("websocket read error");
+        match next {
+            tokio_tungstenite::tungstenite::Message::Ping(_) => {
+                transport_pings += 1;
+                write.flush().await.unwrap();
+                if !sent_protocol_ping {
+                    sent_protocol_ping = true;
+                    write
+                        .send(tokio_tungstenite::tungstenite::Message::binary(
+                            codec::encode_client(&ClientMessage::Ping).unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            }
+            tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
+                if matches!(codec::decode_server(&bytes).unwrap(), ServerMessage::Pong) {
+                    protocol_pong = true;
+                }
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    assert!(
+        transport_pings > 0,
+        "server never probed with transport Ping"
+    );
+    assert!(protocol_pong, "protocol Ping was not answered with Pong");
+    server.abort();
+    let _ = server.await;
+}
+
+/// A client that stops reading while subscribed to high-volume pushes must be
+/// disconnected (bounded queue + write timeout) instead of buffering frames
+/// without bound, and its session/actor resources must be released.
+#[tokio::test]
+async fn websocket_slow_client_is_disconnected_when_queue_fills() {
+    let api = quiet_api().await;
+    let api_weak = Arc::downgrade(&api);
+    let (logs_tx, _logs_rx) = tokio::sync::broadcast::channel(256);
+    let (addr, server) = spawn_limited_server(
+        api,
+        Some(logs_tx.clone()),
+        server::ConnectionLimits {
+            outbound_capacity: 4,
+            heartbeat_interval: Duration::from_secs(5),
+            client_idle_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_millis(50),
+        },
+    )
+    .await;
+
+    let (ws, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    let (mut write, mut read) = ws.split();
+    write
+        .send(tokio_tungstenite::tungstenite::Message::binary(
+            codec::encode_client(&ClientMessage::SubscribeLogs(true)).unwrap(),
+        ))
+        .await
+        .unwrap();
+    // A protocol round-trip guarantees SubscribeLogs(true) was applied.
+    write
+        .send(tokio_tungstenite::tungstenite::Message::binary(
+            codec::encode_client(&ClientMessage::Ping).unwrap(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        match read.next().await.unwrap().unwrap() {
+            tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
+                if matches!(codec::decode_server(&bytes).unwrap(), ServerMessage::Pong) {
+                    break;
+                }
+            }
+            _ => continue,
+        }
+    }
+
+    // Flood pushes while the client holds its socket open without reading.
+    // 64 * 32 KiB exceeds loopback buffers and the 4-frame outbound queue.
+    let chunk = bytes::Bytes::from(vec![b'x'; 32 * 1024]);
+    for _ in 0..64 {
+        let _ = logs_tx.send(chunk.clone());
+    }
+
+    // Keep the client socket open without reading so the disconnect must come
+    // from the server's bounded-queue / write-timeout policy, not a peer close.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match read.next().await {
+                None
+                | Some(Err(_))
+                | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => break,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "stalled client was not disconnected by server"
+    );
+    drop((write, read));
+
+    server.abort();
+    let _ = server.await;
+    assert!(
+        wait_until_released(Duration::from_secs(1), || api_weak.upgrade().is_none()).await,
+        "stalled WebSocket retained its Api"
+    );
 }

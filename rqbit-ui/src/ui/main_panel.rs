@@ -57,12 +57,14 @@ type TorrentActionFuture = Pin<Box<dyn Future<Output = ClientResult<()>> + 'stat
 /// DHT health for the footer indicator, derived from `TorrentClient::dht_stats`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DhtFooterStatus {
-    /// DHT is running and the routing table has nodes.
+    /// DHT is running and has recently responsive routing-table nodes.
     Connected { nodes: usize },
     /// DHT is enabled but the routing table is empty (still bootstrapping,
     /// or the bootstrap nodes are unreachable).
     Connecting,
-    /// The stats request failed with something other than "disabled".
+    /// Only stale/non-responsive entries remain. Stored nodes are not usable.
+    Degraded { stored: usize },
+    /// The worker or stats request failed with something other than "disabled".
     Error,
     /// DHT is turned off on the daemon/session side.
     Disabled,
@@ -72,11 +74,17 @@ enum DhtFooterStatus {
 fn dht_footer_status(res: &ClientResult<DhtStats>) -> DhtFooterStatus {
     match res {
         Ok(stats) => {
-            let nodes = (stats.routing_table_size + stats.routing_table_size_v6) as usize;
-            if nodes > 0 {
-                DhtFooterStatus::Connected { nodes }
-            } else {
-                DhtFooterStatus::Connecting
+            let stored = (stats.routing_table_size + stats.routing_table_size_v6) as usize;
+            let responsive =
+                (stats.routing_table_health_v4.good + stats.routing_table_health_v6.good) as usize;
+            match stats.worker_running {
+                Some(false) => DhtFooterStatus::Error,
+                Some(true) if responsive > 0 => DhtFooterStatus::Connected { nodes: responsive },
+                Some(true) if stored > 0 => DhtFooterStatus::Degraded { stored },
+                Some(true) => DhtFooterStatus::Connecting,
+                // Older daemons do not report worker or responsive-node health.
+                None if stored > 0 => DhtFooterStatus::Connected { nodes: stored },
+                None => DhtFooterStatus::Connecting,
             }
         }
         Err(e) if e.kind == ProtoErrorKind::DhtDisabled => DhtFooterStatus::Disabled,
@@ -1630,6 +1638,9 @@ impl MainPanel {
                 (cx.theme().success, format!("{nodes} nodes"))
             }
             Some(DhtFooterStatus::Connecting) => (cx.theme().warning, "connecting…".to_string()),
+            Some(DhtFooterStatus::Degraded { stored }) => {
+                (cx.theme().warning, format!("0 healthy / {stored} stored"))
+            }
             Some(DhtFooterStatus::Error) => (cx.theme().danger, "error".to_string()),
             Some(DhtFooterStatus::Disabled) => (cx.theme().muted_foreground, "off".to_string()),
             None => (cx.theme().muted_foreground, "—".to_string()),
@@ -2342,7 +2353,7 @@ mod tests {
     // NOTE: no `use super::*` here — it would pull gpui's own `#[test]`
     // attribute macro (re-exported via `use gpui::*` above) into scope and
     // shadow the builtin `#[test]` that `#[gpui_kit::test]` expands to.
-    use super::title_bar_actions;
+    use super::{DhtFooterStatus, dht_footer_status, title_bar_actions};
     use gpui_kit::component::{TitleBar, button::Button};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
@@ -2350,7 +2361,53 @@ mod tests {
         ParentElement as _, Point, Render, StatefulInteractiveElement as _, Styled as _,
         TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
     };
+    use rqbit_protocol::{DhtStats, DhtTableHealth};
     use std::{cell::Cell, rc::Rc};
+
+    #[test]
+    fn dht_footer_requires_a_live_worker_and_responsive_nodes() {
+        let mut stats = DhtStats {
+            routing_table_size: 396,
+            routing_table_size_v6: 260,
+            routing_table_health_v4: DhtTableHealth {
+                bad: 396,
+                ..Default::default()
+            },
+            routing_table_health_v6: DhtTableHealth {
+                bad: 260,
+                ..Default::default()
+            },
+            worker_running: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            dht_footer_status(&Ok(stats.clone())),
+            DhtFooterStatus::Degraded { stored: 656 }
+        );
+
+        stats.worker_running = Some(false);
+        assert_eq!(
+            dht_footer_status(&Ok(stats.clone())),
+            DhtFooterStatus::Error
+        );
+
+        stats.worker_running = Some(true);
+        stats.routing_table_health_v4.good = 3;
+        stats.routing_table_health_v4.bad -= 3;
+        assert_eq!(
+            dht_footer_status(&Ok(stats.clone())),
+            DhtFooterStatus::Connected { nodes: 3 }
+        );
+
+        // Older daemons omit health fields; retain their legacy display.
+        stats.worker_running = None;
+        stats.routing_table_health_v4 = Default::default();
+        stats.routing_table_health_v6 = Default::default();
+        assert_eq!(
+            dht_footer_status(&Ok(stats)),
+            DhtFooterStatus::Connected { nodes: 656 }
+        );
+    }
 
     /// A real `TitleBar` holding one action button, wrapped in a click-counting
     /// ancestor. Clicks on the button that bubble past the title bar are

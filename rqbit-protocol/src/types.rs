@@ -299,13 +299,38 @@ pub struct SessionStats {
     pub uptime_seconds: u64,
 }
 
-/// DHT health — the routing-table sizes the footer indicator reads out of
-/// `DhtStats`. "DHT disabled" is a `ProtoErrorKind::DhtDisabled` response,
-/// not a stats value.
+/// Responsive and non-responsive routing-table entries. Stored node totals alone
+/// are not a health signal: a stale table can contain only `bad` nodes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DhtTableHealth {
+    pub good: u64,
+    pub questionable: u64,
+    pub bad: u64,
+    pub unknown: u64,
+}
+
+/// DHT health read by the footer indicator and diagnostics. Optional worker
+/// status preserves compatibility with older daemons that do not report it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DhtStats {
     pub routing_table_size: u64,
     pub routing_table_size_v6: u64,
+    pub routing_table_health_v4: DhtTableHealth,
+    pub routing_table_health_v6: DhtTableHealth,
+    pub worker_running: Option<bool>,
+    pub worker_restarts: u64,
+    pub last_error: Option<String>,
+    pub last_error_seconds_ago: Option<u64>,
+    pub last_successful_response_seconds_ago: Option<u64>,
+    pub worker_queue_depth: u64,
+    pub requests_total: u64,
+    pub request_timeouts_total: u64,
+    pub dropped_nodes_total: u64,
+    pub dropped_responses_total: u64,
+    pub dropped_announces_total: u64,
+    pub rate_limiter_wait_micros_total: u64,
 }
 
 /// Session-level configuration the UI needs. The torrent list uses
