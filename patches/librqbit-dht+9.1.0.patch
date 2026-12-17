@@ -1,8 +1,12 @@
 diff --git a/src/dht.rs b/src/dht.rs
-index cb418f4..9019a81 100644
+index cb418f4..16084c2 100644
 --- a/src/dht.rs
 +++ b/src/dht.rs
-@@ -4,7 +4,7 @@ use std::{
+@@ -1,10 +1,11 @@
+ use std::{
+     cmp::Reverse,
++    future::Future,
+     net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
      str::FromStr,
      sync::{
          Arc,
@@ -11,7 +15,7 @@ index cb418f4..9019a81 100644
      },
      task::Poll,
      time::{Duration, Instant},
-@@ -17,7 +17,7 @@ use crate::{
+@@ -17,7 +18,7 @@ use crate::{
          FindNodeRequest, GetPeersRequest, Message, MessageKind, Node, PingRequest, Response, Want,
      },
      peer_store::PeerStore,
@@ -20,7 +24,7 @@ index cb418f4..9019a81 100644
  };
  use backon::{ExponentialBuilder, Retryable};
  use bencode::ByteBufOwned;
-@@ -38,7 +38,10 @@ use librqbit_dualstack_sockets::{BindDevice, UdpSocket};
+@@ -38,7 +39,10 @@ use librqbit_dualstack_sockets::{BindDevice, UdpSocket};
  use parking_lot::RwLock;
  
  use serde::Serialize;
@@ -32,7 +36,7 @@ index cb418f4..9019a81 100644
  
  use tokio_util::sync::CancellationToken;
  use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
-@@ -54,12 +57,59 @@ pub struct DhtStats {
+@@ -54,12 +58,59 @@ pub struct DhtStats {
      pub outstanding_requests: usize,
      pub routing_table_size: usize,
      pub routing_table_size_v6: usize,
@@ -92,7 +96,7 @@ index cb418f4..9019a81 100644
  pub struct WorkerSendRequest {
      // If this is set, we are tracking the response in inflight_by_transaction_id
      our_tid: Option<u16>,
-@@ -71,27 +121,43 @@ pub struct WorkerSendRequest {
+@@ -71,27 +122,43 @@ pub struct WorkerSendRequest {
  struct MaybeUsefulNode {
      id: Id20,
      addr: SocketAddr,
@@ -146,7 +150,7 @@ index cb418f4..9019a81 100644
  }
  
  trait RecursiveRequestCallbacks: Sized + Send + Sync + 'static {
-@@ -149,11 +215,21 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksGetPeers {
+@@ -149,11 +216,21 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksGetPeers {
              addr,
          );
  
@@ -173,7 +177,7 @@ index cb418f4..9019a81 100644
      }
  }
  
-@@ -193,7 +269,7 @@ struct RecursiveRequest<C: RecursiveRequestCallbacks> {
+@@ -193,7 +270,7 @@ struct RecursiveRequest<C: RecursiveRequestCallbacks> {
      dht: Arc<DhtState>,
      useful_nodes: RwLock<Vec<MaybeUsefulNode>>,
      peer_tx: tokio::sync::mpsc::UnboundedSender<SocketAddr>,
@@ -182,7 +186,7 @@ index cb418f4..9019a81 100644
      callbacks: C,
  }
  
-@@ -207,7 +283,7 @@ impl RequestPeersStream {
+@@ -207,7 +284,7 @@ impl RequestPeersStream {
      fn new(dht: Arc<DhtState>, info_hash: Id20, announce_port: Option<u16>) -> Self {
          let (peer_tx, peer_rx) = unbounded_channel();
          let make = |is_v4: bool, dht: Arc<DhtState>, peer_tx: UnboundedSender<SocketAddr>| {
@@ -191,7 +195,7 @@ index cb418f4..9019a81 100644
              let rp = Arc::new(RecursiveRequest {
                  max_depth: 4,
                  info_hash,
-@@ -264,7 +340,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
+@@ -264,7 +341,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
          target: Id20,
          addrs: impl Iterator<Item = SocketAddr>,
      ) -> crate::Result<()> {
@@ -200,7 +204,7 @@ index cb418f4..9019a81 100644
          let req = RecursiveRequest {
              max_depth: 4,
              info_hash: target,
-@@ -305,7 +381,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
+@@ -305,7 +382,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
              tokio::select! {
                  biased;
  
@@ -209,7 +213,7 @@ index cb418f4..9019a81 100644
                      let (id, addr, depth) = r.unwrap();
                      futs.push(request_one(id, addr, depth))
                  },
-@@ -338,7 +414,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
+@@ -338,7 +415,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
  impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
      fn request_peers_forever(
          self: &Arc<Self>,
@@ -218,7 +222,7 @@ index cb418f4..9019a81 100644
          is_v4: bool,
      ) -> tokio::task::JoinHandle<()> {
          let this = self.clone();
-@@ -372,7 +448,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
+@@ -372,7 +449,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                  let mut futs = FuturesUnordered::new();
                  loop {
                      tokio::select! {
@@ -227,7 +231,7 @@ index cb418f4..9019a81 100644
                              let (id, addr, depth) = addr.unwrap();
                              futs.push(
                                  this.request_one(id, addr, depth)
-@@ -404,11 +480,11 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
+@@ -404,11 +481,11 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
              .map(|n| (n.id(), n.addr()))
              .take(8)
          {
@@ -244,7 +248,7 @@ index cb418f4..9019a81 100644
          }
  
          Ok(count)
-@@ -470,17 +546,11 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
+@@ -470,17 +547,11 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
          let now = now();
  
          for node in node_it {
@@ -265,7 +269,7 @@ index cb418f4..9019a81 100644
          }
          Ok(())
      }
-@@ -523,26 +593,33 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
+@@ -523,26 +594,33 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
          addr: SocketAddr,
          depth: usize,
          now: Instant,
@@ -307,7 +311,7 @@ index cb418f4..9019a81 100644
              last_response: None,
              returned_peers: false,
              errors_in_a_row: 0,
-@@ -563,16 +640,45 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
+@@ -563,16 +641,45 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
          if closest_nodes.len() > self.useful_nodes_limit {
              let popped = closest_nodes.pop().unwrap();
              if popped.id == node_id {
@@ -355,7 +359,7 @@ index cb418f4..9019a81 100644
  
      // Created requests: (transaction_id, addr) => Requests.
      // If we get a response, it gets removed from here.
-@@ -582,35 +688,86 @@ pub struct DhtState {
+@@ -582,35 +689,86 @@ pub struct DhtState {
      routing_table_v6: RwLock<RoutingTable>,
      listen_addr: SocketAddr,
  
@@ -449,7 +453,7 @@ index cb418f4..9019a81 100644
              listen_addr,
              rate_limiter: make_rate_limiter(),
              peer_store,
-@@ -619,35 +776,59 @@ impl DhtState {
+@@ -619,35 +777,59 @@ impl DhtState {
      }
  
      async fn request(&self, request: Request, addr: SocketAddr) -> crate::Result<ResponseOrError> {
@@ -525,7 +529,7 @@ index cb418f4..9019a81 100644
                  Err(Error::ResponseTimeout(RESPONSE_TIMEOUT))
              }
          }
-@@ -767,6 +948,21 @@ impl DhtState {
+@@ -767,6 +949,21 @@ impl DhtState {
          CompactNodeInfo::new_from_iter(it)
      }
  
@@ -547,7 +551,7 @@ index cb418f4..9019a81 100644
      fn on_received_message(
          self: &Arc<Self>,
          msg: Message<ByteBufOwned>,
-@@ -791,6 +987,9 @@ impl DhtState {
+@@ -791,6 +988,9 @@ impl DhtState {
                      }
                  };
  
@@ -557,7 +561,7 @@ index cb418f4..9019a81 100644
                  let response_or_error = match msg.kind {
                      MessageKind::Error(e) => ResponseOrError::Error(e),
                      MessageKind::Response(r) => ResponseOrError::Response(r),
-@@ -827,15 +1026,11 @@ impl DhtState {
+@@ -827,15 +1027,11 @@ impl DhtState {
                  self.get_table_for_addr(addr)
                      .write()
                      .mark_last_query(&req.id, now());
@@ -578,7 +582,7 @@ index cb418f4..9019a81 100644
              }
              MessageKind::AnnouncePeer(ann) => {
                  self.get_table_for_addr(addr)
-@@ -852,15 +1047,11 @@ impl DhtState {
+@@ -852,15 +1048,11 @@ impl DhtState {
                          ..Default::default()
                      }),
                  };
@@ -599,7 +603,7 @@ index cb418f4..9019a81 100644
              }
              MessageKind::GetPeersRequest(req) => {
                  let want = req
-@@ -885,15 +1076,11 @@ impl DhtState {
+@@ -885,15 +1077,11 @@ impl DhtState {
                          )),
                      }),
                  };
@@ -620,7 +624,7 @@ index cb418f4..9019a81 100644
              }
              MessageKind::FindNodeRequest(req) => {
                  let want = req
-@@ -914,26 +1101,66 @@ impl DhtState {
+@@ -914,26 +1102,66 @@ impl DhtState {
                          ..Default::default()
                      }),
                  };
@@ -698,7 +702,7 @@ index cb418f4..9019a81 100644
          }
      }
  }
-@@ -964,6 +1191,18 @@ impl core::fmt::Debug for ResponseOrError {
+@@ -964,6 +1192,28 @@ impl core::fmt::Debug for ResponseOrError {
      }
  }
  
@@ -714,10 +718,20 @@ index cb418f4..9019a81 100644
 +    .map_err(|e| Error::Bind(Box::new(e)))
 +}
 +
++async fn send_with_timeout(
++    send: impl Future<Output = std::io::Result<usize>>,
++    timeout: Duration,
++) -> crate::Result<usize> {
++    match tokio::time::timeout(timeout, send).await {
++        Ok(result) => result.map_err(Error::Send),
++        Err(_) => Err(Error::SendTimeout(timeout)),
++    }
++}
++
  struct DhtWorker {
      socket: UdpSocket,
      dht: Arc<DhtState>,
-@@ -987,7 +1226,7 @@ fn is_datagram_error(e: &std::io::Error) -> bool {
+@@ -987,7 +1237,7 @@ fn is_datagram_error(e: &std::io::Error) -> bool {
  
  impl DhtWorker {
      fn on_send_error(&self, tid: u16, addr: SocketAddr, err: crate::Error) {
@@ -726,7 +740,7 @@ index cb418f4..9019a81 100644
              self.dht.inflight_by_transaction_id.remove(&(tid, addr))
          {
              let _ = done.send(Err(err)).is_err();
-@@ -1019,9 +1258,9 @@ impl DhtWorker {
+@@ -1019,9 +1269,9 @@ impl DhtWorker {
  
      async fn bootstrap_hostname_with_backoff(&self, addr: &str) -> crate::Result<()> {
          let backoff = ExponentialBuilder::new()
@@ -738,7 +752,7 @@ index cb418f4..9019a81 100644
              .without_max_times();
  
          (|| self.bootstrap_hostname(addr))
-@@ -1042,7 +1281,11 @@ impl DhtWorker {
+@@ -1042,7 +1292,11 @@ impl DhtWorker {
          let mut successes = 0;
          while let Some(resp) = futs.next().await {
              if resp.is_ok() {
@@ -751,7 +765,7 @@ index cb418f4..9019a81 100644
              }
          }
          if successes == 0 {
-@@ -1052,7 +1295,7 @@ impl DhtWorker {
+@@ -1052,7 +1306,7 @@ impl DhtWorker {
      }
  
      async fn bucket_refresher(&self, is_v4: bool) -> crate::Result<()> {
@@ -760,7 +774,7 @@ index cb418f4..9019a81 100644
  
          let table = if is_v4 {
              &self.dht.routing_table_v4
-@@ -1076,7 +1319,9 @@ impl DhtWorker {
+@@ -1076,7 +1330,9 @@ impl DhtWorker {
                      }
                      found += 1;
                      let random_id = bucket.random_within();
@@ -771,7 +785,7 @@ index cb418f4..9019a81 100644
                  }
                  trace!("iteration {}, refreshing {} buckets", iteration, found);
                  iteration += 1;
-@@ -1088,7 +1333,7 @@ impl DhtWorker {
+@@ -1088,7 +1344,7 @@ impl DhtWorker {
          loop {
              tokio::select! {
                  _ = &mut filler => {},
@@ -780,7 +794,7 @@ index cb418f4..9019a81 100644
                      let random_id = random_id.unwrap();
                      let addrs = table
                          .read()
-@@ -1115,7 +1360,7 @@ impl DhtWorker {
+@@ -1115,7 +1371,7 @@ impl DhtWorker {
          };
          let mut futs = FuturesUnordered::new();
          let mut interval = tokio::time::interval(INACTIVITY_TIMEOUT / 4);
@@ -789,7 +803,7 @@ index cb418f4..9019a81 100644
          let looper = async {
              let mut iteration = 0;
              loop {
-@@ -1128,7 +1373,9 @@ impl DhtWorker {
+@@ -1128,7 +1384,9 @@ impl DhtWorker {
                          NodeStatus::Questionable | NodeStatus::Unknown
                      ) {
                          found += 1;
@@ -800,7 +814,7 @@ index cb418f4..9019a81 100644
                      }
                  }
                  trace!("iteration {}, pinging {} nodes", iteration, found);
-@@ -1141,7 +1388,7 @@ impl DhtWorker {
+@@ -1141,7 +1399,7 @@ impl DhtWorker {
          loop {
              tokio::select! {
                  _ = &mut looper => {},
@@ -809,7 +823,7 @@ index cb418f4..9019a81 100644
                      let (id, addr) = r.unwrap();
                      futs.push(async move {
                          table.write().mark_outgoing_request(&id, now());
-@@ -1164,7 +1411,7 @@ impl DhtWorker {
+@@ -1164,7 +1422,7 @@ impl DhtWorker {
      async fn framer(
          &self,
          socket: &UdpSocket,
@@ -818,7 +832,29 @@ index cb418f4..9019a81 100644
          output_tx: Sender<(Message<ByteBufOwned>, SocketAddr)>,
      ) -> crate::Result<()> {
          let writer = async {
-@@ -1225,7 +1472,7 @@ impl DhtWorker {
+@@ -1187,10 +1445,19 @@ impl DhtWorker {
+                     message.kind,
+                 )
+                 .unwrap();
+-                if let Err(e) = socket.send_to(&buf, addr).await {
++                if let Err(e) = send_with_timeout(socket.send_to(&buf, addr), RESPONSE_TIMEOUT).await
++                {
++                    let timed_out = matches!(e, Error::SendTimeout(_));
+                     debug!("error sending to {addr}: {e:#}");
+                     if let Some(tid) = our_tid {
+-                        self.on_send_error(tid, addr, Error::Send(e));
++                        self.on_send_error(tid, addr, e);
++                    }
++                    if timed_out {
++                        // A stalled socket cannot drain the worker queue. Tear
++                        // down the framer so the outer worker rebinds and starts
++                        // with fresh channels instead of reporting a live worker
++                        // forever.
++                        return Err(Error::SendTimeout(RESPONSE_TIMEOUT));
+                     }
+                 }
+             }
+@@ -1225,7 +1492,7 @@ impl DhtWorker {
  
      async fn start(
          self,
@@ -827,7 +863,7 @@ index cb418f4..9019a81 100644
          bootstrap_addrs: &[String],
      ) -> crate::Result<()> {
          let (out_tx, mut out_rx) = channel(1);
-@@ -1233,8 +1480,16 @@ impl DhtWorker {
+@@ -1233,8 +1500,16 @@ impl DhtWorker {
              .framer(&self.socket, in_rx, out_tx)
              .instrument(debug_span!("dht_framer"));
  
@@ -846,7 +882,7 @@ index cb418f4..9019a81 100644
  
          let response_reader = {
              let this = &self;
-@@ -1258,6 +1513,7 @@ impl DhtWorker {
+@@ -1258,6 +1533,7 @@ impl DhtWorker {
          let bucket_refresher_v6 = self
              .bucket_refresher(false)
              .instrument(debug_span!("bucket_refresher_v6"));
@@ -854,7 +890,7 @@ index cb418f4..9019a81 100644
  
          tokio::pin!(framer);
          tokio::pin!(bootstrap);
-@@ -1266,15 +1522,18 @@ impl DhtWorker {
+@@ -1266,15 +1542,18 @@ impl DhtWorker {
          tokio::pin!(bucket_refresher_v4);
          tokio::pin!(pinger_v6);
          tokio::pin!(bucket_refresher_v6);
@@ -876,7 +912,7 @@ index cb418f4..9019a81 100644
                  },
                  err = &mut pinger_v4 => {
                      return Error::task_finished(&"pinger_v4", err);
-@@ -1322,15 +1581,8 @@ impl DhtState {
+@@ -1322,15 +1601,8 @@ impl DhtState {
              let addr = config
                  .listen_addr
                  .unwrap_or((Ipv6Addr::UNSPECIFIED, 0).into());
@@ -894,7 +930,7 @@ index cb418f4..9019a81 100644
  
              let listen_addr = socket.bind_addr();
              info!("DHT listening on {:?}", listen_addr);
-@@ -1345,7 +1597,7 @@ impl DhtState {
+@@ -1345,7 +1617,7 @@ impl DhtState {
  
              let token = config.cancellation_token.take().unwrap_or_default();
  
@@ -903,7 +939,7 @@ index cb418f4..9019a81 100644
              let state = Arc::new(Self::new_internal(
                  peer_id,
                  in_tx,
-@@ -1356,15 +1608,54 @@ impl DhtState {
+@@ -1356,15 +1628,54 @@ impl DhtState {
                  token,
              ));
  
@@ -961,7 +997,7 @@ index cb418f4..9019a81 100644
                      }
                  },
              );
-@@ -1424,16 +1715,29 @@ impl FromSocketAddr for SocketAddrV6 {
+@@ -1424,16 +1735,29 @@ impl FromSocketAddr for SocketAddrV6 {
  mod tests {
      use std::{
          net::{Ipv4Addr, SocketAddr},
@@ -984,7 +1020,7 @@ index cb418f4..9019a81 100644
 +    use super::{
 +        DhtConfig, DhtState, MAX_PENDING_RECURSIVE_NODES, RecursiveRequest,
 +        RecursiveRequestCallbacksFindNodes, Request, WORKER_CHANNEL_CAPACITY, WorkerSendRequest,
-+        make_rate_limiter_for_queries_per_second, queue_node,
++        make_rate_limiter_for_queries_per_second, queue_node, send_with_timeout,
 +    };
      use crate::{
 -        Dht,
@@ -996,7 +1032,7 @@ index cb418f4..9019a81 100644
      };
  
      async fn start_dht(bootstrap_addr: SocketAddr) -> Dht {
-@@ -1498,4 +1802,215 @@ mod tests {
+@@ -1498,4 +1822,227 @@ mod tests {
          let _ = silent.send_to(&[0u8; 20_000], dht.listen_addr()).await;
          assert_answers_ping(&dht).await;
      }
@@ -1102,6 +1138,18 @@ index cb418f4..9019a81 100644
 +            state.enqueue_worker_response(worker_request(id)),
 +            Err(Error::DhtDead)
 +        ));
++    }
++
++    #[tokio::test]
++    async fn udp_send_timeout_is_bounded() {
++        let timeout = Duration::from_millis(10);
++        let result = send_with_timeout(std::future::pending(), timeout).await;
++        assert!(matches!(result, Err(Error::SendTimeout(d)) if d == timeout));
++
++        let sent = send_with_timeout(std::future::ready(Ok(42)), timeout)
++            .await
++            .unwrap();
++        assert_eq!(sent, 42);
 +    }
 +
 +    #[tokio::test]
@@ -1213,7 +1261,7 @@ index cb418f4..9019a81 100644
 +    }
  }
 diff --git a/src/error.rs b/src/error.rs
-index 2a0078a..1d2fd42 100644
+index 2a0078a..29669b7 100644
 --- a/src/error.rs
 +++ b/src/error.rs
 @@ -30,6 +30,9 @@ pub enum Error {
@@ -1225,6 +1273,15 @@ index 2a0078a..1d2fd42 100644
 +
      #[error("receiver is dead")]
      ReceiverDead,
+ 
+@@ -50,6 +53,8 @@ pub enum Error {
+ 
+     #[error("error sending: {0:#}")]
+     Send(#[source] std::io::Error),
++    #[error("UDP send timed out after {0:?}")]
++    SendTimeout(Duration),
+     #[error("error in recv: {0:#}")]
+     Recv(#[source] std::io::Error),
  
 diff --git a/src/lib.rs b/src/lib.rs
 index af4e29f..840a01a 100644
